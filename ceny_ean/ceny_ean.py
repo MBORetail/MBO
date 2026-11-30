@@ -93,11 +93,26 @@ def vytvor_adaptery(klice, debug_dir):
 from mp.base import ean_platny  # noqa: E402
 
 
-def normalizuj_ean(v):
-    s = str(v or "").strip()
+def _jeden_ean(s):
+    s = s.strip()
     if s.endswith(".0"):          # Excel uloží EAN jako číslo
         s = s[:-2]
-    return "".join(ch for ch in s if ch.isdigit())
+    e = "".join(ch for ch in s if ch.isdigit())
+    if len(e) == 11 and ean_platny(e.zfill(12)):   # UPC, kterému Excel ubral úvodní nulu
+        e = e.zfill(12)
+    return e
+
+
+def normalizuj_ean(v):
+    """Číslice EAN. Když je v buňce víc kódů (např. "629…571, 643…811"), vezme první platný."""
+    s = str(v or "")
+    import re
+    casti = [c for c in re.split(r"[,;/|\s]+", s.strip()) if c.strip()]
+    if len(casti) > 1:
+        kody = [_jeden_ean(c) for c in casti]
+        kody = [k for k in kody if k]
+        return next((k for k in kody if ean_platny(k)), kody[0] if kody else "")
+    return _jeden_ean(s)
 
 
 def pismeno_na_index(spec):
@@ -373,6 +388,8 @@ def prehled(wb, vstup, klice, vys, kurzy=None, insight=None, param=None, dalsi_s
     from zisk import urci_kategorii
     kurzy = kurzy or {}
     insight = insight or {}
+    if param:
+        param.kurzy = kurzy
     sl_nakup = param.najdi_sloupec(dalsi_sloupce) if param else None
     sl_kat = param.najdi_sloupec_kategorie(dalsi_sloupce) if param else None
     objednavka = bool(sl_nakup)
@@ -435,6 +452,7 @@ def prehled(wb, vstup, klice, vys, kurzy=None, insight=None, param=None, dalsi_s
         if not nazev:   # název ze vstupního souboru, pokud tam je
             nazev = next((str(v) for h, v in z.items()
                           if h.lower() in ("nazev", "název", "name", "produkt", "popis", "item description",
+                                           "products", "product",
                                            "description", "product name", "item name") and v), "")
         kat, zdroj = urci_kategorii(z.get(sl_kat) if sl_kat else None, ins.get("category"), nazev)
         radek = {1: ean, 2: nazev, 3: f"{'parfém' if kat == 'parfem' else 'kosmetika'} ({zdroj})"}
@@ -709,8 +727,8 @@ def main():
               f" „{hlavicka[i]}“")
     spatne = [z["ean"] for z in vstup if not ean_platny(z["ean"])]
     if spatne:
-        print(f"! {len(spatne)} EAN má neplatnou kontrolní číslici – Kaufland je přeskočí, eBay je zkusí "
-              f"hledat jako text. Např.: {', '.join(spatne[:5])}", file=sys.stderr)
+        print(f"! {len(spatne)} EAN má neplatnou kontrolní číslici (interní kódy, překlepy) – přeskočí se. "
+              f"Např.: {', '.join(spatne[:5])}", file=sys.stderr)
 
     iso = dt.date.today().isocalendar()
     beh = a.beh or f"{iso[0]}-W{iso[1]:02d}"

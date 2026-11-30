@@ -32,15 +32,16 @@ VYCHOZI = {
     "FIX_AMAZON_DE": (0.0, "Amazon.de fixní poplatek EUR (jen když API nevrátí skutečné poplatky)"),
     "FIX_ALLEGRO_PL": (0.0, "Allegro.pl fixní poplatek EUR"),
     "FIX_ALLEGRO_CZ": (0.0, "Allegro.cz fixní poplatek EUR"),
-    "DOPRAVA_DE": (0.0, "vaše náklady na dopravu 1 ks do DE, EUR"),
-    "DOPRAVA_CZ": (0.0, "vaše náklady na dopravu 1 ks do CZ, EUR"),
-    "DOPRAVA_PL": (0.0, "vaše náklady na dopravu 1 ks do PL, EUR"),
+    "DOPRAVA_DE": (0.0, "vaše náklady na dopravu 1 ks do DE (EUR, nebo s měnou např. 6 EUR)"),
+    "DOPRAVA_CZ": (0.0, "vaše náklady na dopravu 1 ks do CZ (EUR, nebo s měnou např. 75 CZK)"),
+    "DOPRAVA_PL": (0.0, "vaše náklady na dopravu 1 ks do PL (EUR, nebo s měnou např. 20 PLN)"),
 }
 # Kategorie pro provize: "parfem" nebo "kosmetika".
 # Pořadí: sloupec "kategorie" ve vstupu > kategorie z Kaufland Assortment Insight > klíčová slova v názvu.
 SLOVA_PARFEM = ("parfum", "parfüm", "parfém", "perfum", "eau de", "edp", "edt", "cologne", "duft",
                 "fragrance", "extrait", "body mist", "körperspray", "deo parfum", "toaletní voda", "parfémová voda")
-NAZVY_SLOUPCE_KATEGORIE = ("kategorie", "category", "kategorie zbozi", "kategorie zboží", "typ")
+NAZVY_SLOUPCE_KATEGORIE = ("kategorie", "category", "kategorie zbozi", "kategorie zboží", "typ",
+                           "main category", "hlavní kategorie", "hlavni kategorie", "product type")
 
 
 def urci_kategorii(vstup_hodnota=None, insight_kategorie=None, titul=None):
@@ -62,21 +63,36 @@ NAZVY_SLOUPCE_NAKUP = ("nakupni cena", "nákupní cena", "nakup", "nákup", "nak
 
 
 def _f(v):
-    try:
-        return float(str(v).replace(",", ".").replace(" ", "").replace(" ", ""))
-    except (TypeError, ValueError):
-        return None
+    """Číslo z textu: "12,50" -> 12.5, "120+" -> 120, "75 Kč" -> 75."""
+    if isinstance(v, (int, float)):
+        return float(v)
+    import re
+    m = re.search(r"-?\d+(?:[.,]\d+)?", str(v or "").replace("\u00a0", "").replace(" ", ""))
+    return float(m.group(0).replace(",", ".")) if m else None
+
+
+def _mena(v):
+    """Měna uvedená u částky ("75 CZK", "75 Kč", "6 EUR", "6 €"), jinak EUR."""
+    t = str(v or "").upper()
+    if "CZK" in t or "KČ" in t or "KC" in t:
+        return "CZK"
+    if "PLN" in t or "ZŁ" in t or "ZL" in t:
+        return "PLN"
+    return "EUR"
 
 
 class Parametry:
     def __init__(self):
         self.hodnoty = {}
+        self.meny = {}                  # měna u DOPRAVA_* ("75 CZK")
+        self.kurzy = {}                 # nastaví se při exportu (CZK za 1 jednotku měny)
         self.z_env = set()
         for k, (vych, _) in VYCHOZI.items():
             v = _f(os.environ.get(k))
             if v is not None:
                 self.z_env.add(k)
             self.hodnoty[k] = vych if v is None else v
+            self.meny[k] = _mena(os.environ.get(k)) if k.startswith("DOPRAVA_") else "EUR"
         self.nakup_mena = (os.environ.get("NAKUP_MENA") or "CZK").strip().upper()
         self.nakup_s_dph = (os.environ.get("NAKUP_S_DPH") or "ne").strip().lower() in ("ano", "1", "true", "yes")
         self.dph_nakup = _f(os.environ.get("DPH_NAKUP")) or 21.0
@@ -119,15 +135,30 @@ class Parametry:
         dph = self.hodnoty.get(f"DPH_{zeme}", 0.0)
         provize = self.provize(mp, kategorie)
         fix = self.hodnoty.get(f"FIX_{mp.upper()}", 0.0)
-        doprava = self.hodnoty.get(f"DOPRAVA_{zeme}", 0.0)
+        doprava = self.doprava_eur(zeme)
         trzba = prodej_eur / (1 + dph / 100)
         poplatek = poplatek_eur if poplatek_eur is not None else prodej_eur * provize / 100 + fix
         zisk = trzba - poplatek - nakup_eur - doprava
         return round(zisk, 2), (round(zisk / trzba * 100, 1) if trzba else None)
 
+    def doprava_eur(self, zeme):
+        k = f"DOPRAVA_{zeme}"
+        c, m = self.hodnoty.get(k, 0.0), self.meny.get(k, "EUR")
+        if m == "EUR" or not c:
+            return c
+        if m in self.kurzy and "EUR" in self.kurzy:
+            return c * self.kurzy[m] / self.kurzy["EUR"]
+        raise ValueError(f"{k}: chybí kurz {m}/EUR")
+
     def radky_popisu(self):
         out = [["Nákupní cena: měna", self.nakup_mena, "NAKUP_MENA"],
                ["Nákupní cena je s DPH", "ano" if self.nakup_s_dph else "ne", "NAKUP_S_DPH"]]
         for k, (_, popis) in VYCHOZI.items():
-            out.append([popis, self.hodnoty[k], k + ("" if k in self.z_env else "  (výchozí)")])
+            hodnota = self.hodnoty[k]
+            if self.meny.get(k, "EUR") != "EUR" and hodnota:
+                try:
+                    hodnota = f"{hodnota:g} {self.meny[k]} (= {self.doprava_eur(k.split('_')[1]):.2f} EUR)"
+                except ValueError:
+                    hodnota = f"{hodnota:g} {self.meny[k]}"
+            out.append([popis, hodnota, k + ("" if k in self.z_env else "  (výchozí)")])
         return out

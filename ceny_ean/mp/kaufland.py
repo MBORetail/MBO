@@ -63,7 +63,8 @@ class Kaufland(Adapter):
             return Vysledek("nenalezeno", zprava="neplatný EAN (chybná kontrolní číslice)")
         # /buybox naostro vrací 404, proto jen jeden dotaz na EAN
         pokusy = [
-            (f"/products/ean/{ean}", {"storefront": self.storefront, "embedded": "units"}),
+            (f"/products/ean/{ean.zfill(13) if len(ean) == 12 else ean}",
+             {"storefront": self.storefront, "embedded": "units"}),
         ]
         posledni_chyba = ""
         for cesta, params in pokusy:

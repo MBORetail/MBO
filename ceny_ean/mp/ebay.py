@@ -7,7 +7,7 @@ Doprava: počítá se do Německa (deliveryCountry:DE + kontext uživatele v DE)
 import base64
 import time
 
-from .base import Adapter, Nabidka, Vysledek, cislo
+from .base import Adapter, Nabidka, Vysledek, cislo, ean_platny
 
 TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token"
 SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
@@ -82,6 +82,8 @@ class EbayDE(Adapter):
         # 1) přesně podle katalogového GTIN, 2) EAN jako hledaný text (nabídky mimo katalog eBay)
         if self.vycerpano:
             return Vysledek("chyba", zprava=LIMIT)
+        if not ean_platny(ean):   # interní kódy / překlepy – nespotřebovávat denní limit
+            return Vysledek("nenalezeno", zprava="neplatný EAN (chybná kontrolní číslice)")
         for dotaz in ({"gtin": ean}, {"q": ean}):
             r = self._hledej(**dotaz)
             if r.status_code == 429:

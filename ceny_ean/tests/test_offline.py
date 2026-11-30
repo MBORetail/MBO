@@ -348,9 +348,9 @@ class TestEbayLimit(unittest.TestCase):
             db = ce.Databaze(os.path.join(tmp, "t.sqlite"))
             with mock.patch.object(a.session, "request", side_effect=odp) as req, \
                     mock.patch("sys.stderr"):
-                ce.zpracuj_marketplace(a, ["1", "2", "3", "4"], "b", db, False, lambda *x: None)
+                ce.zpracuj_marketplace(a, ["4006381333931", "96385074", "5901234123457", "6290171075738"], "b", db, False, lambda *x: None)
             self.assertEqual(req.call_count, 2)                    # žádné opakování po 429
-            self.assertEqual(db.hotove("b", "ebay_de"), {"1"})     # zbytek zůstane na příště
+            self.assertEqual(db.hotove("b", "ebay_de"), {"4006381333931"})     # zbytek zůstane na příště
 
 
 class TestCenikExanta(unittest.TestCase):
@@ -428,11 +428,11 @@ class TestEbayProdeje(unittest.TestCase):
             with mock.patch.object(a.session, "request",
                                    side_effect=[Odpoved(200, hledani), Odpoved(200, hledani), Odpoved(429, {})]), \
                     mock.patch("sys.stderr"):
-                ce.zpracuj_marketplace(a, ["1", "2"], "b", db, False, lambda *x: None)
-                ce.zpracuj_prodeje_ebay(a, ["1", "2"], "b", db, 3)
-            self.assertEqual(db.hotove("b", "ebay_de"), {"1", "2"})    # ceny obou EAN uložené
+                ce.zpracuj_marketplace(a, ["4006381333931", "96385074"], "b", db, False, lambda *x: None)
+                ce.zpracuj_prodeje_ebay(a, ["4006381333931", "96385074"], "b", db, 3)
+            self.assertEqual(db.hotove("b", "ebay_de"), {"4006381333931", "96385074"})    # ceny obou EAN uložené
             self.assertEqual(db.prodeje("b"), {})                       # odhad doplní další běh
-            self.assertEqual(set(db.bez_odhadu_prodeju("b", "ebay_de")), {"1", "2"})
+            self.assertEqual(set(db.bez_odhadu_prodeju("b", "ebay_de")), {"4006381333931", "96385074"})
 
 
 class TestAmazon(unittest.TestCase):
@@ -560,3 +560,53 @@ class TestSloupcePismenem(unittest.TestCase):
         self.assertEqual(len(vstup), 2)
         self.assertEqual(hl[ce.najdi_sloupec("E", hl)], "sloupec E")
         self.assertEqual(vstup[0]["sloupec E"], "12.5")
+
+
+class TestRomscent(unittest.TestCase):
+    def test_normalizace_ean_z_ceniku(self):
+        n = ce.normalizuj_ean
+        self.assertEqual(n("6295199790571, 6438585524811 "), "6295199790571")
+        self.assertEqual(n("6291255879433, 6295532112558"), "6291255879433")
+        self.assertEqual(n("629360592008, 6290360592008"), "6290360592008")   # první neplatný -> druhý
+        self.assertEqual(n("88300107407 "), "088300107407")                    # UPC bez úvodní nuly
+        self.assertEqual(n("3770006409141 "), "3770006409141")
+        self.assertEqual(n(4006381333931.0), "4006381333931")
+
+    def test_doprava_v_korunach_a_provize(self):
+        import zisk
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PROVIZE_", "FIX_", "DPH_", "DOPRAVA_", "NAKUP_"))}
+        env.update({"NAKUP_MENA": "EUR", "DOPRAVA_DE": "6", "DOPRAVA_CZ": "75 CZK"})
+        with mock.patch.dict(os.environ, env, clear=True):
+            p = zisk.Parametry()
+        p.kurzy = {"CZK": 1.0, "EUR": 25.0}
+        self.assertEqual(p.doprava_eur("DE"), 6.0)
+        self.assertEqual(p.doprava_eur("CZ"), 3.0)
+        # Kaufland.cz parfém: 500 Kč = 20 €; 20/1.21 = 16.529 − 10 % z 20 (2.0) − nákup 10 − doprava 3 = 1.53
+        self.assertEqual(p.spocti("kaufland_cz", 20.0, 10.0, "parfem"), (1.53, 9.3))
+        # eBay.de parfém: 30 €; 30/1.19 = 25.21 − 11 % z 30 (3.3) − fix 0.35 − nákup 10 − doprava 6 = 5.56
+        self.assertEqual(p.spocti("ebay_de", 30.0, 10.0, "parfem")[0], 5.56)
+        self.assertIn("75 CZK (= 3.00 EUR)", [r[1] for r in p.radky_popisu()])
+
+    def test_kategorie_a_sklad_z_ceniku(self):
+        from openpyxl import Workbook, load_workbook
+        import zisk
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "romscent.xlsx")
+            wb = Workbook()
+            wb.active.append(["Product Ids", "EAN", "Main Category", "Subcategory", "Products", "Manufacturers",
+                              "STOCK", "Price", "Order"])
+            wb.active.append([1, "6290171075738 ", "Perfume", "Unisex", "9PM EDP 100ml", "Afnan", "120+", 17.5, 0])
+            wb.active.append([2, "4006381333931 ", "Cosmetics", "Hand creams", "Hand Cream 75ml", "X", "3 ", 4, 0])
+            wb.save(src)
+            vstup, dalsi, hl = ce.nacti_vstup(src, "B", vrat_hlavicku=True)
+            with mock.patch.dict(os.environ, {"SLOUPEC_NAKUP": hl[ce.najdi_sloupec("H", hl)], "NAKUP_MENA": "EUR"}):
+                param = zisk.Parametry()
+            db = ce.Databaze(os.path.join(tmp, "t.sqlite"))
+            out = os.path.join(tmp, "o.xlsx")
+            ce.export_xlsx(out, vstup, dalsi, ["kaufland_de"], db.vysledky("b"), {}, {"CZK": 1, "EUR": 25}, {}, param)
+            ws = load_workbook(out)["Přehled"]
+            h = [c.value for c in ws[1]]
+            r1, r2 = (dict(zip(h, [c.value for c in ws[i]])) for i in (2, 3))
+            self.assertEqual((r1["Název produktu"], r1["Kategorie (provize)"]), ("9PM EDP 100ml", "parfém (vstup)"))
+            self.assertEqual((r1["Nákupní cena bez DPH EUR"], r1["Sklad dodavatele ks"]), (17.5, 120))
+            self.assertEqual(r2["Kategorie (provize)"], "kosmetika (vstup)")
